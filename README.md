@@ -110,8 +110,8 @@ pyinstaller --clean --noconfirm packaging/app.spec
 - 打包配置在 `packaging/app.spec`（onedir 模式：启动快、杀软误报少）
 - 用户说明在 `packaging/使用说明.txt`
 - Windows 版由 GitHub Actions 在云端构建：见 `.github/workflows/build-windows.yml`
-  （推送 `v*` 标签或手动触发）。普通 ZIP 与小体积 7z 内容相同，任选一个解压。
-  构建使用无界面 OpenCV，排除视频插件。两种格式均解压测试识别、复核、改分和 Excel 下载。
+  （推送 `v*` 标签或手动触发）。Windows 版只发布 `LuShen-windows.7z`。
+  构建使用无界面 OpenCV，排除视频插件。解压后测试识别、复核、改分和 Excel 下载。
 
 ### 信创 Linux（银河麒麟 V10 / arm64，飞腾 D2000）
 

@@ -75,38 +75,32 @@ jobs:
           "@
           Set-Content -Path (Join-Path $app "start.bat") -Value $bat -Encoding ascii
 
-      - name: 制作普通 ZIP 和高压缩 7z，分别解压验收
+      - name: 制作 7z 压缩包并解压验收
         shell: pwsh
         run: |
           $sevenZip = (Get-Command 7z.exe -ErrorAction Stop).Source
-          foreach ($format in @("zip", "7z")) {
-            $archive = Join-Path $PWD "dist\LuShen-windows.$format"
-            $check = Join-Path $PWD "dist\check-$format"
-            Push-Location "dist\发布"
-            & $sevenZip a "-t$format" -mx=9 $archive LuShen
-            Pop-Location
-            if ($LASTEXITCODE -ne 0) { Write-Host "::error::压缩失败 $format"; exit 1 }
-            & $sevenZip x $archive "-o$check" -y
-            if ($LASTEXITCODE -ne 0) { Write-Host "::error::解压失败 $format"; exit 1 }
-            python -u packaging/test_bundle.py "$check\LuShen\LuShen.exe" 2>&1 | Tee-Object -FilePath "$check\test.log"
-            if ($LASTEXITCODE -ne 0) {
-              $tail = (Get-Content "$check\test.log" -Tail 50) -join "%0A"
-              Write-Host "::error title=$format 成品验收失败::$tail"
-              exit 1
-            }
-            Get-FileHash $archive -Algorithm SHA256 | Format-List
+          $archive = Join-Path $PWD "dist\LuShen-windows.7z"
+          $check = Join-Path $PWD "dist\check-7z"
+          Push-Location "dist\发布"
+          & $sevenZip a -t7z -mx=9 $archive LuShen
+          Pop-Location
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::7z 压缩失败"; exit 1 }
+          & $sevenZip x $archive "-o$check" -y
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::7z 解压失败"; exit 1 }
+          python -u packaging/test_bundle.py "$check\LuShen\LuShen.exe" 2>&1 | Tee-Object -FilePath "$check\test.log"
+          if ($LASTEXITCODE -ne 0) {
+            $tail = (Get-Content "$check\test.log" -Tail 50) -join "%0A"
+            Write-Host "::error title=7z 成品验收失败::$tail"
+            exit 1
           }
-          Get-ChildItem "dist\LuShen-windows.*" | ForEach-Object {
-            Write-Host ("{0} {1:N1} MiB" -f $_.Name, ($_.Length / 1MB))
-          }
+          Get-FileHash $archive -Algorithm SHA256 | Format-List
+          Write-Host ("LuShen-windows.7z {0:N1} MiB" -f ((Get-Item $archive).Length / 1MB))
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
           name: LuShen-windows
-          path: |
-            dist/LuShen-windows.zip
-            dist/LuShen-windows.7z
+          path: dist/LuShen-windows.7z
           retention-days: 60
 
       - name: 发布到 Release（免登录直接下载）
@@ -117,8 +111,8 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $notes = @"
-          Windows 免安装版。普通 ZIP 和小体积 7z 内容相同，任选一种。
+          Windows 免安装版。请下载 LuShen-windows.7z。
           请解压至新文件夹后双击 start.bat，保留整个 _internal 目录。
           默认离线，内网有视觉模型接口时可启用 LLM 复核。
           "@
-          gh release create $tag dist/LuShen-windows.zip dist/LuShen-windows.7z --title "鲁小审 · 汇卷 $tag" --notes $notes --latest
+          gh release create $tag dist/LuShen-windows.7z --title "鲁小审 · 汇卷 $tag" --notes $notes --latest
