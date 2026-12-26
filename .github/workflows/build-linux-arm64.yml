@@ -5,7 +5,7 @@ name: 构建信创 Linux arm64 免安装包
 # 构建容器：manylinux_2_28（glibc 2.28 打底，所以能在麒麟的 2.31 上跑）
 #
 # 触发方式：
-#   1. 打 linux-v* 标签（会自动把 zip 挂到 Release，免登录直接下载）
+#   1. 打 linux-v* 标签（会自动把 tar.xz 挂到 Release，免登录直接下载）
 #   2. 在 Actions 页面手动点运行（产物在 Artifacts 里）
 #   3. ci-linux-* 调试标签：只构建、不发 Release
 #
@@ -35,7 +35,7 @@ jobs:
           uname -m
           test "$(uname -m)" = "aarch64"
 
-      - name: 在 manylinux_2_28 容器里构建（依赖 + PyInstaller + 冒烟测试 + 打 zip）
+      - name: 在 manylinux_2_28 容器里构建（依赖 + PyInstaller + 冒烟测试 + 打 tar.xz）
         run: |
           set -o pipefail
           docker run --rm \
@@ -50,7 +50,7 @@ jobs:
         run: |
           set -o pipefail
           docker run --rm \
-            -v "$GITHUB_WORKSPACE/dist:/dist:ro" \
+            -v "$GITHUB_WORKSPACE/dist/check-linux:/dist:ro" \
             -v "$GITHUB_WORKSPACE/packaging:/packaging:ro" \
             debian:bullseye-slim \
             bash /packaging/compat-test.sh 2>&1 | tee /tmp/compat.log
@@ -59,7 +59,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LuShen-linux-aarch64
-          path: dist/LuShen-linux-aarch64.zip
+          path: dist/LuShen-linux-aarch64.tar.xz
           retention-days: 60
 
       - name: 发布到 Release（免登录直接下载）
@@ -72,7 +72,7 @@ jobs:
           ## 鲁小审 · 汇卷 —— 信创 Linux / arm64 免安装版
 
           适配 **银河麒麟桌面操作系统 V10 / V10 SP1（2203）**、**arm64（飞腾 D2000 等）**。
-          解压后进目录执行 `bash start.sh` 即可使用。
+          在 Linux 本地磁盘执行 `tar -xJf LuShen-linux-aarch64.tar.xz`，然后进 LuShen 目录执行 `bash start.sh` 即可使用。
 
           - 完全离线可用，不需要安装 Python / Java，不需要联网
           - 服务只监听 `127.0.0.1`，同内网其他人访问不到
@@ -82,10 +82,10 @@ jobs:
 
           遇到「权限不够」就执行 `chmod +x LuShen start.sh`。
           EOF
-          gh release create "$tag" dist/LuShen-linux-aarch64.zip \
+          gh release create "$tag" dist/LuShen-linux-aarch64.tar.xz \
             --title "鲁小审 · 汇卷 $tag（信创 Linux arm64）" \
             --notes-file /tmp/notes.md \
-            || gh release upload "$tag" dist/LuShen-linux-aarch64.zip --clobber
+            || gh release upload "$tag" dist/LuShen-linux-aarch64.tar.xz --clobber
 
       - name: 失败时把日志推到 ci-log 分支（免登录可读，事后删掉即可）
         if: failure()

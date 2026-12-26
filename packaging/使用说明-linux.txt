@@ -6,7 +6,8 @@
 
 一、怎么用
 ----------
-1. 把整个文件夹解压到任意位置，例如 /home/你的用户名/LuShen
+1. 将压缩包复制到麒麟本机目录，在终端执行 tar -xJf LuShen-linux-aarch64.tar.xz
+   请在 Linux 文件系统解压以保留软链接，不要先在 Windows 或 U 盘解压。
    （不要只拷 LuShen 这个文件，_internal 文件夹必须一起在）
 2. 在这个文件夹里右键 →「在终端中打开」，敲：
        bash start.sh

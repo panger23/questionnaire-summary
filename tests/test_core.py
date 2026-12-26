@@ -7,12 +7,15 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.engine.grid import Grid, _merge_runs  # noqa: E402
+from src.engine.grid import Grid, _merge_runs, find_grid  # noqa: E402
+from src.engine.header import Header, parse_header  # noqa: E402
+from src.engine.pipeline import NotQuestionnaireError, process_pdf  # noqa: E402
 from src.engine.marks import (  # noqa: E402
     AMBIGUOUS_SECOND_RATIO,
     CELL_INSET,
@@ -54,6 +57,35 @@ class GridTests(unittest.TestCase):
         self.assertEqual(_merge_runs(np.array([5, 6, 7, 20, 21])), [6, 20])
         self.assertEqual(_merge_runs(np.array([], dtype=int)), [])
 
+    def test_ignore_instructions_and_follow_actual_borders(self):
+        mask = make_mask()
+        mask[600:605, ::2] = True  # 说明文字的墨量超过分值表头的短横线
+        mask[2100:2105, ::2] = True
+        h, v = H.copy(), V.copy()
+        h[1] += 25
+        v[2] += 50
+        for row, y in enumerate(h):
+            left, right = (v[2], v[12]) if row in (2, 3) else (v[0], v[-1])
+            mask[y, left:right + 1] = True
+        for x in v:
+            mask[h[4]:h[-1] + 1, x] = True
+        grid = find_grid(mask)
+        self.assertTrue(grid.ok)
+        self.assertEqual((grid.h, grid.v), (h, v))
+        self.assertEqual(grid.score_column_count, 10)
+        self.assertEqual(grid.score_col_band(9), (v[11], v[12]))
+
+    def test_header_uses_one_ocr_even_with_wide_padding(self):
+        crop = np.full((100, 800), 255, dtype=np.uint8)
+        crop[:, 30:731:100] = 0
+        with patch("src.engine.header._ocr_selected_cells",
+                   return_value=["某分行专项审计", "张三", "李四"]) as read, \
+             patch("src.engine.header._ocr") as fallback:
+            self.assertEqual(parse_header(crop), Header("某分行专项审计", "张三", "李四"))
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args[2], [1, 3, 5])
+        fallback.assert_not_called()
+
 
 class MarkTests(unittest.TestCase):
     def test_single_mark_is_read(self):
@@ -92,6 +124,53 @@ class MarkTests(unittest.TestCase):
         readings = read_indicator_rows(mask, grid, LAYOUT)
         self.assertIsNone(readings[0].score)
         self.assertIsNone(sum_scores(readings))
+
+    def test_heaviest_column_wins_even_with_vertical_stroke(self):
+        mask = make_mask()
+        for row in INDICATOR_ROWS:
+            paint_cell(mask, row, 0, thickness=8)
+        mask[H[4]:H[9], V[3]+30:V[3]+60] = True
+        readings = read_indicator_rows(mask, Grid(H, V, True))
+        self.assertEqual([r.score for r in readings], [9] * 5)
+        self.assertTrue(all(r.note for r in readings))
+
+
+class PipelineTests(unittest.TestCase):
+    def test_local_and_optional_review(self):
+        from src.llm.client import RowVerdict
+
+        mask = make_mask()
+        for y in H:
+            mask[y:y + 4, V[0]:V[-1]] = True
+        for x in V:
+            mask[H[4]:H[-1], x:x + 4] = True
+        for row in INDICATOR_ROWS:
+            paint_cell(mask, row, 0)
+        clean = np.where(mask, 0, 255).astype(np.uint8)
+        paint_cell(mask, 4, 1, thickness=15)
+        flagged = np.where(mask, 0, 255).astype(np.uint8)
+        for mode, calls in (("local", 0), ("flagged", 5), ("all", 10)):
+            client = Mock()
+            client.usage.failures = 0
+            client.read_row.return_value = RowVerdict(10, 1)
+            pages = [(1, clean), (2, flagged)]
+            with patch("src.engine.pipeline.count_pages", return_value=2), \
+                 patch("src.engine.pipeline.render_pages", return_value=pages), \
+                 patch("src.engine.pipeline.parse_header", return_value=Header("某分行专项审计", "张三", "李四")) as read:
+                out = process_pdf("test.pdf", llm_client=None if mode == "local" else client,
+                                  llm_scope=mode)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual([r.total for r in out.results], [50, 50])
+            self.assertEqual(client.read_row.call_count, calls)
+            if calls:
+                self.assertEqual(client.read_row.call_args.args[1], [str(i) for i in range(10, 0, -1)])
+
+    def test_blank_file_rejected(self):
+        blank = np.full((100, 100), 255, dtype=np.uint8)
+        with patch("src.engine.pipeline.count_pages", return_value=1), \
+             patch("src.engine.pipeline.render_pages", return_value=[(1, blank)]), \
+             self.assertRaises(NotQuestionnaireError):
+            process_pdf("blank.pdf")
 
 
 class LlmParseTests(unittest.TestCase):

@@ -3,8 +3,7 @@
 双通道的分工：
   通道 A（墨迹）——确定性、可复现，负责判"勾在哪一格"，但它分不清 √ 和 ×。
   通道 B（LLM）——负责语义判断：多标记时哪个是 √、哪个是作废的 ×；也处理"直接写数字"。
-两者不一致时，只有在"代码通道自己就看到两格墨量接近"时才允许 LLM 的结论生效，
-否则保持代码结论。理由：勾的尾巴扫过竖线也会造成两格有墨，那不是真的两个标记。
+两边均有分数且不一致时暂用 LLM 结果，标黄交人工核对。
 """
 from __future__ import annotations
 
@@ -16,7 +15,7 @@ from typing import Callable
 import numpy as np
 
 from .grid import Grid, find_grid
-from .header import Header, header_crop, parse_header, read_score_layout
+from .header import Header, header_crop, parse_header
 from .marks import (
     RowReading,
     default_layout,
@@ -129,51 +128,17 @@ class NotQuestionnaireError(RuntimeError):
     """上传的文件不是这个问卷板式（或压根不是问卷），应当立刻中止并提示用户。"""
 
 
-def check_questionnaire(pdf_path: str, dpi: int = 200, max_pages: int = 3) -> None:
-    """上传后先"验明正身"：前几页必须能找到评分表格、且表头能读出内容。
-
-    不是这个板式就直接抛 NotQuestionnaireError，避免把整份不相干的文件
-    当成问卷处理一遍、最后给出一堆"未识别分行"的垃圾结果。
-    """
-    examined = 0
-    table_pages = 0
-    header_ok = 0
-
-    for _page_no, gray in render_pages(pdf_path, dpi=dpi):
-        mask = ink_mask(gray)
-        if mask.mean() < BLANK_PAGE_MAX_INK:
-            continue
-        examined += 1
-
-        grid = find_grid(mask)
-        if not grid.ok:
-            angle = estimate_skew(gray)
-            if abs(angle) >= 0.1:
-                gray = deskew(gray, angle)
-                mask = ink_mask(gray)
-                grid = find_grid(mask)
-
-        if grid.ok and grid.score_column_count >= 3:
-            table_pages += 1
-            if header_ok < 2:
-                header = parse_header(header_crop(gray, grid))
-                if header.project or header.assistant:
-                    header_ok += 1
-
-        if examined >= max_pages:
-            break
-
-    if examined == 0:
+def _check_questionnaire(sample: list[PageResult]) -> None:
+    """复用首批非空页的正式识别结果校验版式，避免额外渲染和 OCR。"""
+    if not sample:
+        raise NotQuestionnaireError("整份文件看起来全是空白页，没有识别到任何内容。")
+    if not any(r.grid_ok for r in sample):
         raise NotQuestionnaireError(
-            "整份文件看起来全是空白页（或扫描全黑），没有识别到任何内容。")
-    if table_pages == 0:
+            f"检查了前 {len(sample)} 张非空页，都没有找到「评分表格」。"
+            "请确认问卷版式和扫描清晰度。")
+    if not any(r.header.project or r.header.assistant for r in sample):
         raise NotQuestionnaireError(
-            f"检查了前 {examined} 页，都没有找到「评分表格」。"
-            "这份文件看起来不是《审计项目组组员满意度调查问卷》，已停止处理以免给出错误结果。")
-    if header_ok == 0:
-        raise NotQuestionnaireError(
-            "找到了表格，但表头里的「项目名称 / 审计组长 / 组长助手」一个都没认出来，"
-            "可能不是这个问卷板式；也可能是扫描太糊。已停止处理。")
+            "找到了表格，但没有识别到项目名称或组长助手。请确认问卷版式和扫描清晰度。")
 
 
 def process_pdf(pdf_path: str, dpi: int = 300, progress: Progress | None = None,
@@ -188,12 +153,7 @@ def process_pdf(pdf_path: str, dpi: int = 300, progress: Progress | None = None,
     results: list[PageResult] = []
     blank_pages: list[int] = []
     jobs: list[tuple[int, int, np.ndarray]] = []
-    header_cache: dict[tuple[str, str, str], Header] = {}
-    if not skip_check:
-        check_questionnaire(pdf_path)
-
     total_pages = count_pages(pdf_path)
-    score_layout: list[tuple[int, int]] | None = None  # 一份文档只读一次表头分值
 
     for page_no, gray in render_pages(pdf_path, dpi=dpi):
         mask = ink_mask(gray)
@@ -204,6 +164,9 @@ def process_pdf(pdf_path: str, dpi: int = 300, progress: Progress | None = None,
             if progress:
                 progress(page_no, total_pages)
             continue
+
+        if not skip_check and len(results) == 3:
+            _check_questionnaire(results)
 
         # 先按原图找网格；找不到再判断是不是扫描倾斜，纠偏后重试
         grid = find_grid(mask)
@@ -229,39 +192,36 @@ def process_pdf(pdf_path: str, dpi: int = 300, progress: Progress | None = None,
                 progress(page_no, total_pages)
             continue
 
-        if score_layout is None:
-            score_layout = read_score_layout(gray, grid) or default_layout(grid)
-        readings = read_indicator_rows(mask, grid, score_layout)
+        readings = read_indicator_rows(mask, grid)
         flags = [
             Flag(f"{indicator_name(r.index)}：{r.note}", r.detail)
             for r in readings if r.note
         ]
 
         header = parse_header(header_crop(gray, grid))
-        cached = header_cache.get(header.key())
-        if cached is not None:
-            header = cached
-        else:
-            header_cache[header.key()] = header
-            if not header.project:
-                flags.append(Flag("表头的「项目名称」没认出来", "这一列的 OCR 结果为空"))
-            if not header.assistant:
-                flags.append(Flag("表头的「组长助手」没认出来", "这一列的 OCR 结果为空"))
+        if not header.project:
+            flags.append(Flag("表头的「项目名称」没认出来", "这一列的 OCR 结果为空"))
+        if not header.lead:
+            flags.append(Flag("表头的「审计组长」没认出来", "这一列的 OCR 结果为空"))
+        if not header.assistant:
+            flags.append(Flag("表头的「组长助手」没认出来", "这一列的 OCR 结果为空"))
 
         results.append(
             PageResult(page=page_no, header=header, readings=readings,
                        total=sum_scores(readings), grid_ok=True, flags=flags,
                        grid_h=list(grid.h), grid_v=list(grid.v), skew=angle,
-                       max_score=max(score for _i, score in score_layout),
                        crop_box=(grid.v[0], grid.h[max(0, grid.header_row - 1)],
                                  grid.v[-1], grid.h[-1]))
         )
         # llm_scope = "flagged" 时，只把这一批里有问题的页送去复核，省时省钱
         if llm_client is not None and (llm_scope == "all" or flags or sum_scores(readings) is None):
-            for row_idx, rgb in enumerate(crop_rows_for_llm(gray, grid, score_layout)):
+            for row_idx, rgb in enumerate(crop_rows_for_llm(gray, grid)):
                 jobs.append((len(results) - 1, row_idx, rgb))
         if progress:
             progress(page_no, total_pages)
+
+    if not skip_check and len(results) <= 3:
+        _check_questionnaire(results)
 
     if llm_client is not None and jobs:
         # 进度按"页"报给界面（一次复核一页里的 5 行，5 行全答完 = 这页答完）
@@ -274,7 +234,7 @@ def process_pdf(pdf_path: str, dpi: int = 300, progress: Progress | None = None,
 
         collected: dict[tuple[int, int], object] = {}
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            llm_labels = [f"{score}" for _i, score in (score_layout or [])] or None
+            llm_labels = [str(score) for score in range(10, 0, -1)]
             futures = {pool.submit(llm_client.read_row, rgb, llm_labels): (pi, ri)
                        for pi, ri, rgb in jobs}
             done = 0

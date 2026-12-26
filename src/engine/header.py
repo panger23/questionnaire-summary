@@ -4,11 +4,8 @@
 
 关键难点：不同表格的列宽、合并单元格都不一样，OCR 还会把相邻两格粘成一块
 （例如「2025年山东省分行征信管」和「审计组长」被读成一段）。
-所以这里不再依赖 OCR 文本框的相对位置，而是：
-  1. 先在表头这一条里找出竖线，把表头切成若干「单元格」；
-  2. 把 OCR 出的每段文字按 x 坐标归到对应单元格；
-  3. 再按「标签格 → 右边那格是值」的方式取字段。
-切不出单元格时，退回按标签相邻关系解析的旧办法。
+标准表头先切格，把项目、组长、助手三个值拼在一起识别一次。
+只有切分或内容校验失败时，才重试单格或整行。
 """
 from __future__ import annotations
 
@@ -24,7 +21,6 @@ _OCR = None
 _OCR_LOCK = threading.Lock()  # OCR 引擎是全局单例，多个任务同时跑时串行调用
 
 PROJECT_RE = re.compile(r"\d{4}\s*年.*?(分行|审计|项目)")
-SCORE_RE = re.compile(r"(\d+)\s*分")
 CLEAN_RE = re.compile(r"[\s:：·．.]+")
 
 
@@ -109,7 +105,8 @@ def _cell_bounds(crop: np.ndarray) -> list[tuple[int, int]]:
     lines = _merge_runs(np.where(columns > 0.80 * height)[0])
     if len(lines) < 4:  # 没有足够的内部分隔线，切了也没意义
         return []
-    edges = [0, *lines, width]
+    # 七格的八条边齐全时，最外两侧是裁图留白，不能把留白算成额外的格子。
+    edges = lines if len(lines) == 8 else [0, *lines, width]
     bounds: list[tuple[int, int]] = []
     for left, right in zip(edges, edges[1:]):
         if right - left >= 24:
@@ -277,45 +274,22 @@ def _parse_by_labels(items: list[dict]) -> Header:
                   assistant=value_after("组长助手"))
 
 
-def read_score_layout(gray: np.ndarray, grid) -> list[tuple[int, int]] | None:
-    """读表头那一行，识别出每个分值格印的是几分。
-
-    返回 [(分值列序号, 分值), ...]，按从左到右排序；识别不出来返回 None。
-    有了它就不用假设"一定是 10 档、从左到右 10..1"——
-    换成 5 档、或者中间夹了「小计」列，都能自动对上。
-    """
-    if not grid.score_v or len(grid.score_v) < 2:
-        return None
-    y0, y1 = grid.row_band(grid.header_row)
-    x_start = grid.v[grid.score_v[0]]
-    x_end = grid.v[grid.score_v[-1]]
-    strip = gray[y0:y1, x_start:x_end]
-    if strip.size == 0:
-        return None
-
-    with _OCR_LOCK:
-        result, _ = _ocr()(_to_bgr(strip))
-    found: dict[int, int] = {}
-    for box, text, score in result or []:
-        match = SCORE_RE.search(_clean(text) or "")
-        if not match:
-            continue
-        value = int(match.group(1))
-        if not 1 <= value <= 100:
-            continue
-        cx = _center(box)[0] + x_start
-        for index in range(len(grid.score_v) - 1):
-            left, right = grid.score_col_band(index)
-            if left <= cx < right:
-                found[index] = value
-                break
-    if len(found) < 3:
-        return None
-    return sorted(found.items())
-
-
 def parse_header(crop: np.ndarray) -> Header:
-    """对表头裁图做 OCR 并解析三个字段。"""
+    """标准的七格表头只识别三个值，避免每页重复识别整行和标签。"""
+    bounds = _cell_bounds(crop)
+    if len(bounds) == 7:
+        indices = [1, 3, 5]
+        values = _ocr_selected_cells(crop, bounds, indices)
+        for i, valid in enumerate((_looks_project, _looks_name, _looks_name)):
+            if not valid(values[i]):
+                left, right = bounds[indices[i]]
+                retry = _ocr_cell_text(crop[:, left:right])
+                if valid(retry):
+                    values[i] = retry
+        if _looks_project(values[0]) and _looks_name(values[2]):
+            return Header(*values)
+
+    # 格子切分异常时，利用整行的标签和相对位置恢复字段。
     with _OCR_LOCK:
         result, _ = _ocr()(_to_bgr(crop))
     items = []
@@ -331,16 +305,6 @@ def parse_header(crop: np.ndarray) -> Header:
     if not items:
         return Header(project="", lead="", assistant="")
     items = _merge_stacked(items)
-
-    # 首选：按单元格切分。这张表家族固定是 7 格：
-    # [项目名称][项目值][审计组长][组长值][组长助手][助手值][备注]
-    # 7 格时只 OCR 第 1/3/5 格（省时间），并用形如"20xx年…审计""姓名"来校验；
-    # 校验不过或格数不是 7，再退回逐格全 OCR、最后退回整行解析。
-    bounds = _cell_bounds(crop)
-    if len(bounds) == 7:
-        project, lead, assistant = _ocr_selected_cells(crop, bounds, [1, 3, 5])
-        if _looks_project(project) and _looks_name(assistant):
-            return Header(project=project, lead=lead, assistant=assistant)
 
     if bounds:
         cell_texts = [_ocr_cell_text(crop[:, left:right]) for left, right in bounds]

@@ -1,14 +1,12 @@
 """判断每个评价指标勾在哪一列 —— 靠像素墨量，不靠 OCR。
 
-为什么不用 OCR 找勾：勾不是字符，OCR 会把无意义的笔迹当噪声丢掉。
-实测整页 OCR 在 270 个评分格里只吐出 22 个识别框，绝大多数勾根本没被识别；
-而墨迹法 270/270 全对，速度快两个数量级。
+打勾和手写数字都按所在格计分。仅按墨量暂取分数，多处笔迹交人工核对。
 
 判定规则：
   1. 每行的 10 个分值格各算一个"墨量占比"（墨迹像素 / 格内像素）；
   2. 最高的一格就是勾所在，分值 = 10 - 列序号；
   3. 若最高格墨量 < 1%，说明这行没勾 → 标黄；
-  4. 若第二高格 ≥ 最高格的 25%，说明墨迹跨了两格（画叉又打勾 / 勾尾越界 / 压在分界线上）
+  4. 若次高格也达到 1%，或达到最高格的 25%，说明可能有多处笔迹
      → 仍然给出取值，但标黄交人确认。
 """
 from __future__ import annotations
@@ -17,13 +15,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .grid import Grid
+from .grid import Grid, INDICATOR_ROWS, SCORE_COL_END, SCORE_COL_START
 
-# 评分列在 14 列里的下标区间；列 c 对应分值 10-(c-2)
-SCORE_COL_START = 2
-SCORE_COL_END = 12  # 不含
-# 五个评价指标所在行（0 起的表格行号），第 9 行是"总体评分"，不读
-INDICATOR_ROWS = (4, 5, 6, 7, 8)
 # 指标名称（仅用于给人看的提示文字，识别本身不依赖它）
 INDICATOR_NAMES = ("任务分工", "沟通协调", "团结协作", "专业技术", "关爱扶持")
 
@@ -32,7 +25,7 @@ HAS_MARK_MIN_RATIO = 0.010  # 最高格墨量低于 1% 视为没勾
 AMBIGUOUS_SECOND_RATIO = 0.25  # 次高格 ≥ 最高格 25% 视为跨格
 
 # 分值列从左到右对应的分（与表头印刷的 10分…1分 一致）
-SCORE_LABELS = tuple(f"{n}分" for n in range(10, 0, -1))
+SCORE_LABELS = tuple(f"{n}分" for n in range(SCORE_COL_END - SCORE_COL_START, 0, -1))
 
 def _ink_ratio(mask: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> float:
     ys, ye = y0 + CELL_INSET, y1 - CELL_INSET
@@ -43,7 +36,7 @@ def _ink_ratio(mask: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> float:
 
 
 def default_layout(grid: Grid) -> list[tuple[int, int]]:
-    """拿不到表头分值时的兜底：从左到右按 N, N-1, … 排列。"""
+    """按标准问卷列序从 10 分到 1 分。"""
     count = grid.score_column_count
     return [(index, count - index) for index in range(count)]
 
@@ -80,10 +73,7 @@ def read_indicator_rows(mask: np.ndarray, grid: Grid,
     out: list[RowReading] = []
     for position, row in enumerate(grid.data_rows):
         ratios = _ratios_for_row(mask, grid, row, columns)
-        best_i = int(np.argmax(ratios))
-        best = ratios[best_i]
-        rest = [r for i, r in enumerate(ratios) if i != best_i]
-        second = max(rest) if rest else 0.0
+        best, second, best_i, second_i = top_two(ratios)
 
         if best < HAS_MARK_MIN_RATIO:
             out.append(RowReading(row=row, score=None, ratios=ratios,
@@ -91,9 +81,9 @@ def read_indicator_rows(mask: np.ndarray, grid: Grid,
             continue
 
         note = detail = ""
-        if second >= AMBIGUOUS_SECOND_RATIO * best:
+        if second >= HAS_MARK_MIN_RATIO or second >= AMBIGUOUS_SECOND_RATIO * best:
             best_label = f"{columns[best_i][1]}分"
-            second_label = f"{columns[ratios.index(second)][1]}分"
+            second_label = f"{columns[second_i][1]}分"
             note = f"两个格子都有笔迹，暂取 {best_label}，请确认"
             detail = f"{best_label} 墨量 {best:.2%}，{second_label} 墨量 {second:.2%}"
 

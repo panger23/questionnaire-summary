@@ -45,16 +45,16 @@ fi
 echo "== 构建机：$(uname -m)，Python：$("$PY" -V 2>&1)，glibc：$(ldd --version 2>/dev/null | head -1)"
 
 echo "== 安装依赖"
-"$PY" -m pip install -q --upgrade pip
-"$PY" -m pip install -q -r requirements.txt
-"$PY" -m pip install -q pyinstaller
+"$PY" -m pip install -q --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple
+"$PY" -m pip install -q -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 # 网页端不做任何 GUI 操作：换成 headless 版 OpenCV，
 # 免得成品在没装 libGL / X11 的内网机器上 import cv2 就崩。
 if "$PY" -m pip show opencv-python >/dev/null 2>&1; then
   "$PY" -m pip uninstall -q -y opencv-python
 fi
-"$PY" -m pip install -q opencv-python-headless
+"$PY" -m pip install -q -r packaging/requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+"$PY" -m unittest discover -s tests
 
 echo "== 依赖自检（PyInstaller 的静态分析看不到部分动态 import，这里先跑一遍真导入）"
 "$PY" - <<'PY'
@@ -81,32 +81,6 @@ if command -v objdump >/dev/null 2>&1; then
     | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -u -V | tail -n 3 || true
 fi
 
-echo "== 冒烟测试：起服务、请求首页"
-./dist/LuShen/LuShen --no-browser --port 8799 >/tmp/lushen-smoke.log 2>&1 &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
-
-"$PY" - <<'PY'
-import time
-import urllib.request
-
-for _ in range(90):
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:8799/", timeout=3) as resp:
-            if resp.status == 200:
-                print("冒烟测试通过：首页返回 200")
-                raise SystemExit(0)
-    except SystemExit:
-        raise
-    except Exception:  # noqa: BLE001 服务还没起来
-        time.sleep(1)
-raise SystemExit("冒烟测试失败：打包后的程序没能正常起来")
-PY
-
-kill "$pid" 2>/dev/null || true
-trap - EXIT
-tail -n 5 /tmp/lushen-smoke.log || true
-
 echo "== 组装发布目录"
 rm -rf dist/发布
 mkdir -p dist/发布/LuShen
@@ -115,30 +89,15 @@ cp packaging/使用说明-linux.txt dist/发布/LuShen/README.txt
 cp packaging/start.sh dist/发布/LuShen/start.sh
 chmod +x dist/发布/LuShen/LuShen dist/发布/LuShen/start.sh
 
-echo "== 打 zip（用 Python 写，保留可执行位，解压即用）"
-"$PY" - <<'PY'
-import os
-import shutil
-import zipfile
-
-out = "dist/LuShen-linux-aarch64.zip"
-base = "dist/发布"
-with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-    for dirpath, _dirnames, filenames in os.walk(base):
-        for name in sorted(filenames):
-            full = os.path.join(dirpath, name)
-            arc = os.path.relpath(full, base).replace(os.sep, "/")
-            mode = 0o755 if os.stat(full).st_mode & 0o111 else 0o644
-            info = zipfile.ZipInfo(arc, date_time=(2026, 1, 1, 0, 0, 0))
-            info.external_attr = mode << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
-            with open(full, "rb") as src, zf.open(info, "w") as dst:
-                shutil.copyfileobj(src, dst, 1 << 20)
-
-size = os.path.getsize(out) / 1048576
-total = sum(os.path.getsize(os.path.join(d, f))
-            for d, _n, fs in os.walk(base) for f in fs) / 1048576
-print(f"成品：{out}  压缩包 {size:.1f} MB，解压后 {total:.1f} MB")
-PY
-
-echo "== 完成"
+echo "== 用 tar.xz 保留 PyInstaller 的相对软链接和可执行权限"
+archive=dist/LuShen-linux-aarch64.tar.xz
+tar -C dist/发布 -cJf "$archive" LuShen
+sha256sum "$archive"
+du -h "$archive"
+mkdir -p dist/check-linux
+tar -C dist/check-linux -xJf "$archive"
+if find dist/check-linux/LuShen -xtype l -print -quit | grep -q .; then
+  echo "解压后存在失效软链接"
+  exit 1
+fi
+"$PY" packaging/test_bundle.py bash dist/check-linux/LuShen/start.sh

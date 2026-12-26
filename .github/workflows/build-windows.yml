@@ -3,7 +3,7 @@ name: 构建 Windows 免安装包
 on:
   workflow_dispatch:        # 也可以在 GitHub 页面手动点运行
   push:
-    tags: ["v*"]            # 打 tag 就自动构建
+    tags: ["v*", "ci-win-*"]            # 打 tag 就自动构建
 
 permissions:
   contents: write   # 发布 Release 需要
@@ -21,9 +21,12 @@ jobs:
 
       - name: 安装依赖
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller
+          python -m pip install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple
+          pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+          pip uninstall -y opencv-python
+          pip install -r packaging/requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+          python -c "import cv2; print(cv2.__version__)"
+          python -m unittest discover -s tests
 
       - name: 打包
         run: pyinstaller --clean --noconfirm packaging/app.spec
@@ -41,25 +44,10 @@ jobs:
               Write-Host "已删除 _internal/pymupdf/$d"
             }
           }
+          # 只排除 Windows 的视频插件，保留 RapidOCR 使用的 cv2 主模块。
+          Get-ChildItem "dist\LuShen\_internal" -Recurse -File -Filter "opencv_videoio_ffmpeg*.dll" | Remove-Item
           $size = (Get-ChildItem "dist\LuShen" -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
           Write-Host ("精简后未压缩体积：{0:N1} MB" -f $size)
-
-      - name: 冒烟测试（打包后的程序能不能起来并响应首页）
-        shell: pwsh
-        run: |
-          $proc = Start-Process -FilePath "dist\LuShen\LuShen.exe" `
-            -ArgumentList "--no-browser","--port","8799" -PassThru
-          $ok = $false
-          for ($i = 0; $i -lt 40; $i++) {
-            Start-Sleep -Seconds 2
-            try {
-              $r = Invoke-WebRequest "http://127.0.0.1:8799/" -UseBasicParsing -TimeoutSec 5
-              if ($r.StatusCode -eq 200) { $ok = $true; break }
-            } catch { }
-          }
-          try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
-          if (-not $ok) { Write-Error "打包后的程序没能正常启动"; exit 1 }
-          Write-Host "冒烟测试通过：首页返回 200"
 
       - name: 组装发布包
         shell: pwsh
@@ -81,30 +69,25 @@ jobs:
           "@
           Set-Content -Path (Join-Path $app "start.bat") -Value $bat -Encoding ascii
 
-          Compress-Archive -Path "dist\发布\LuShen" -DestinationPath "dist\LuShen-windows.zip" -CompressionLevel Optimal -Force
-
-      - name: 制作 90MB 分卷（微信/邮件单文件有大小限制）
+      - name: 制作普通 ZIP 和高压缩 7z，分别解压验收
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "dist\分卷" | Out-Null
-          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
-          if (-not (Test-Path $sevenZip)) { $sevenZip = "C:\Program Files (x86)\7-Zip\7z.exe" }
-          if (-not (Test-Path $sevenZip)) { throw "找不到 7z.exe" }
-          # 切到 dist\发布 里再压缩，这样解压出来就是 LuShen/ 这一层，不会嵌 dist\发布
+          $sevenZip = (Get-Command 7z.exe -ErrorAction Stop).Source
           Push-Location "dist\发布"
-          & $sevenZip a -v90m -mx=5 "..\分卷\LuShen-windows.7z" "LuShen" | Select-Object -Last 3
-          Pop-Location
-          Get-ChildItem "dist\分卷" | ForEach-Object {
-            Write-Host ("  {0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB))
+          foreach ($format in @("zip", "7z")) {
+            $archive = "..\LuShen-windows.$format"
+            & $sevenZip a "-t$format" -mx=9 $archive LuShen
+            if ($LASTEXITCODE -ne 0) { throw "压缩失败 $format" }
+            & $sevenZip x $archive "-o..\check-$format" -y
+            if ($LASTEXITCODE -ne 0) { throw "解压失败 $format" }
+            python ..\..\packaging\test_bundle.py "..\check-$format\LuShen\LuShen.exe"
+            if ($LASTEXITCODE -ne 0) { throw "成品测试失败 $format" }
+            Get-FileHash $archive -Algorithm SHA256 | Format-List
           }
-
-      - name: 显示体积
-        shell: pwsh
-        run: |
-          $zip = Get-Item "dist\LuShen-windows.zip"
-          Write-Host ("压缩包：{0:N1} MB" -f ($zip.Length / 1MB))
-          $dir = (Get-ChildItem "dist\发布\LuShen" -Recurse | Measure-Object -Property Length -Sum).Sum
-          Write-Host ("解压后：{0:N1} MB" -f ($dir / 1MB))
+          Pop-Location
+          Get-ChildItem "dist\LuShen-windows.*" | ForEach-Object {
+            Write-Host ("{0} {1:N1} MiB" -f $_.Name, ($_.Length / 1MB))
+          }
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
@@ -112,34 +95,19 @@ jobs:
           name: LuShen-windows
           path: |
             dist/LuShen-windows.zip
-            dist/分卷/*.7z.*
+            dist/LuShen-windows.7z
           retention-days: 60
 
       - name: 发布到 Release（免登录直接下载）
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
           $notes = @"
-          ## 鲁审 · 汇卷 $tag
-
-          Windows 免安装版。解压后双击 `start.bat` 即可使用。
-
-          - 完全离线可用，不需要安装 Python / Java
-          - 解压后双击 `start.bat`，Chrome 会自动打开操作页面
-          - 首次运行如遇「未知发布者」提示，点「更多信息 → 仍要运行」
-          - 使用说明见压缩包内的 `README.txt`
-
-          ### 分卷版（单个文件 90MB，适合微信/邮件传输）
-
-          如果一次传输不能超过 100MB，请下载 `LuShen-windows.7z.001`、`.002`……
-          全部放到同一个文件夹后，用 **7-Zip** 或 **WinRAR** 右键点 `.001` → 提取即可。
-
-          > 只有一个文件 `.zip`（175MB），适合 U 盘/内网共享盘传输。
+          Windows 免安装版。普通 ZIP 和小体积 7z 内容相同，任选一种。
+          请解压至新文件夹后双击 start.bat，保留整个 _internal 目录。
+          默认离线，内网有视觉模型接口时可启用 LLM 复核。
           "@
-          $assets = @("dist\LuShen-windows.zip")
-          $assets += Get-ChildItem "dist\分卷\*.7z.*" | ForEach-Object { $_.FullName }
-          Write-Host "将上传：$($assets.Count) 个文件"
-          gh release create $tag @assets --title "鲁审 · 汇卷 $tag" --notes $notes --latest
+          gh release create $tag dist/LuShen-windows.zip dist/LuShen-windows.7z --title "鲁小审 · 汇卷 $tag" --notes $notes --latest
